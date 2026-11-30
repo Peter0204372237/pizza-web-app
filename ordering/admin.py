@@ -184,4 +184,5 @@ class OrderAdmin(admin.ModelAdmin):
         "total",
         "placed_at",
     )
+    exclude = ("idempotency_key", "request_fingerprint")
     inlines = [OrderItemInline]

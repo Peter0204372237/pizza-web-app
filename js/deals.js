@@ -20,6 +20,28 @@
         }
     }
 
+    function setDealLink(link, value) {
+        let target;
+        try {
+            target = new URL(value, window.location.href);
+        } catch (_error) {
+            link.removeAttribute("href");
+            link.setAttribute("aria-disabled", "true");
+            return;
+        }
+
+        const hasScheme = /^[a-z][a-z\d+.-]*:/i.test(value);
+        if ((hasScheme && target.protocol !== "https:") ||
+            (!hasScheme && target.origin !== window.location.origin)) {
+            link.removeAttribute("href");
+            link.setAttribute("aria-disabled", "true");
+            return;
+        }
+
+        link.href = target.href;
+        link.removeAttribute("aria-disabled");
+    }
+
     function setOfferContent(container, deal, titleSelector, badgeSelector) {
         const image = container.querySelector("img");
         image.decoding = "async";
@@ -31,7 +53,7 @@
         container.querySelector(badgeSelector).hidden = !deal.badge;
         renderPrices(container, deal);
         const link = container.querySelector("a");
-        link.href = deal.button_url;
+        setDealLink(link, deal.button_url);
         link.textContent = deal.button_text;
     }
 
@@ -76,7 +98,7 @@
             featured.querySelector(".deal-description").textContent = featuredDeal.description;
             renderPrices(featured, featuredDeal);
             const link = featured.querySelector("a");
-            link.href = featuredDeal.button_url;
+            setDealLink(link, featuredDeal.button_url);
             link.textContent = featuredDeal.button_text;
             featured.hidden = false;
         } else {

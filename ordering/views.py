@@ -1,21 +1,33 @@
+import hashlib
+import ipaddress
 import json
 import mimetypes
 import re
+import uuid
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import unquote
 
 from django.conf import settings
 from django.contrib.staticfiles import finders
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.http import FileResponse, Http404, JsonResponse
 from django.shortcuts import get_object_or_404
 from django.templatetags.static import static
 from django.utils import timezone
 from django.views.decorators.csrf import ensure_csrf_cookie
 from django.views.decorators.http import require_GET, require_POST
+from django_ratelimit.decorators import ratelimit
 
-from .models import Category, Deal, MenuItem, Order, OrderItem, Pizza
+from .models import (
+    Category,
+    Deal,
+    MenuItem,
+    Order,
+    OrderItem,
+    Pizza,
+    is_safe_deal_button_url,
+)
 
 
 PIZZA_SIZES = {"S", "M", "L", "XL"}
@@ -45,6 +57,42 @@ EXTRA_TOPPINGS = {
     "Bacon",
     "Pineapple",
 }
+
+
+def client_ip(request):
+    if settings.IS_VERCEL:
+        vercel_ip = request.META.get("HTTP_X_VERCEL_FORWARDED_FOR", "").strip()
+        try:
+            return str(ipaddress.ip_address(vercel_ip))
+        except ValueError:
+            pass
+    return request.META.get("REMOTE_ADDR", "")
+
+
+def ratelimit_ip(request):
+    return client_ip(request)
+
+
+def order_tracking_rate_key(group, request):
+    reference = ""
+    phone = ""
+    try:
+        payload = json.loads(request.body)
+        if isinstance(payload, dict):
+            reference = str(payload.get("order", "")).strip().upper()
+            phone = re.sub(r"\D", "", str(payload.get("phone", "")))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        pass
+    value = "|".join((client_ip(request), reference, phone))
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def rate_limited_response(retry_after):
+    return JsonResponse(
+        {"error": "Too many requests. Please try again later."},
+        status=429,
+        headers={"Retry-After": str(retry_after)},
+    )
 PAGE_NAMES = {
     "cart.html",
     "categories.html",
@@ -130,7 +178,9 @@ def serialize_deal(deal):
         ),
         "promotion_schedule": deal.promotion_schedule,
         "button_text": deal.button_text,
-        "button_url": deal.button_url,
+        "button_url": (
+            deal.button_url if is_safe_deal_button_url(deal.button_url) else ""
+        ),
         "is_featured": deal.is_featured,
     }
 
@@ -430,8 +480,27 @@ def quote_items(raw_items):
     return [prepare_item(raw_item) for raw_item in raw_items]
 
 
+def order_request_fingerprint(payload):
+    canonical_payload = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical_payload).hexdigest()
+
+
 @require_POST
+@ratelimit(
+    group="order-quotes",
+    key="ip",
+    rate="60/10m",
+    method="POST",
+    block=False,
+)
 def quote_order(request):
+    if getattr(request, "limited", False):
+        return rate_limited_response(600)
     if request.content_type != "application/json":
         return error_response("Send the order items as JSON.", status=415)
     try:
@@ -478,14 +547,46 @@ def quote_order(request):
 
 
 @require_POST
+@ratelimit(
+    group="order-creations",
+    key="ip",
+    rate="10/h",
+    method="POST",
+    block=False,
+)
 def create_order(request):
+    if getattr(request, "limited", False):
+        return rate_limited_response(3600)
     if request.content_type != "application/json":
         return error_response("Send the order as JSON.", status=415)
     try:
         payload = json.loads(request.body)
-        if not isinstance(payload, dict):
-            raise ValueError("The order data must be an object.")
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return error_response("The order body must contain valid JSON.")
+    if not isinstance(payload, dict):
+        return error_response("The order data must be an object.")
 
+    raw_idempotency_key = request.headers.get("Idempotency-Key", "").strip()
+    try:
+        idempotency_key = str(uuid.UUID(raw_idempotency_key))
+    except (AttributeError, ValueError):
+        return error_response("Send a valid Idempotency-Key UUID.")
+
+    fingerprint = order_request_fingerprint(payload)
+    existing_order = (
+        Order.objects.prefetch_related("items")
+        .filter(idempotency_key=idempotency_key)
+        .first()
+    )
+    if existing_order is not None:
+        if existing_order.request_fingerprint != fingerprint:
+            return error_response(
+                "This idempotency key was already used for a different order.",
+                status=409,
+            )
+        return JsonResponse(serialize_order(existing_order), status=201)
+
+    try:
         customer = payload.get("customer")
         raw_items = payload.get("items")
         if not isinstance(customer, dict):
@@ -502,8 +603,6 @@ def create_order(request):
             required=False,
         )
         items = quote_items(raw_items)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return error_response("The order body must contain valid JSON.")
     except ValueError as error:
         return error_response(str(error))
 
@@ -513,42 +612,75 @@ def create_order(request):
     )
     discount_total, discounts = calculate_order_discount(items)
     total = subtotal - discount_total
-    with transaction.atomic():
-        order = Order.objects.create(
-            customer_name=customer_name,
-            phone=phone,
-            address=address,
-            city=city,
-            instructions=instructions,
-            subtotal=subtotal,
-            discount_total=discount_total,
-            discounts=discounts,
-            total=total,
+    try:
+        with transaction.atomic():
+            order = Order.objects.create(
+                customer_name=customer_name,
+                phone=phone,
+                address=address,
+                city=city,
+                instructions=instructions,
+                subtotal=subtotal,
+                discount_total=discount_total,
+                discounts=discounts,
+                total=total,
+                idempotency_key=idempotency_key,
+                request_fingerprint=fingerprint,
+            )
+            OrderItem.objects.bulk_create(
+                [
+                    OrderItem(
+                        order=order,
+                        pizza=item["pizza"],
+                        menu_item=item["menu_item"],
+                        pizza_name=(
+                            item["pizza"].name
+                            if item["pizza"] is not None
+                            else item["menu_item"].name
+                        ),
+                        quantity=item["quantity"],
+                        unit_price=item["unit_price"],
+                        options=item["options"],
+                    )
+                    for item in items
+                ]
+            )
+    except IntegrityError:
+        existing_order = (
+            Order.objects.prefetch_related("items")
+            .filter(idempotency_key=idempotency_key)
+            .first()
         )
-        OrderItem.objects.bulk_create(
-            [
-                OrderItem(
-                    order=order,
-                    pizza=item["pizza"],
-                    menu_item=item["menu_item"],
-                    pizza_name=(
-                        item["pizza"].name
-                        if item["pizza"] is not None
-                        else item["menu_item"].name
-                    ),
-                    quantity=item["quantity"],
-                    unit_price=item["unit_price"],
-                    options=item["options"],
-                )
-                for item in items
-            ]
-        )
+        if existing_order is None:
+            raise
+        if existing_order.request_fingerprint != fingerprint:
+            return error_response(
+                "This idempotency key was already used for a different order.",
+                status=409,
+            )
+        return JsonResponse(serialize_order(existing_order), status=201)
 
     return JsonResponse(serialize_order(order), status=201)
 
 
 @require_POST
+@ratelimit(
+    group="order-tracking-ip",
+    key="ip",
+    rate="30/10m",
+    method="POST",
+    block=False,
+)
+@ratelimit(
+    group="order-tracking",
+    key=order_tracking_rate_key,
+    rate="12/10m",
+    method="POST",
+    block=False,
+)
 def track_order(request):
+    if getattr(request, "limited", False):
+        return rate_limited_response(600)
     if request.content_type != "application/json":
         return error_response("Send the tracking details as JSON.", status=415)
     try:
@@ -559,7 +691,7 @@ def track_order(request):
         phone_value = payload.get("phone", "").strip()
     except (json.JSONDecodeError, UnicodeDecodeError, AttributeError, ValueError):
         return error_response("Enter a valid order reference and phone number.")
-    if not re.fullmatch(r"PS-[A-Z0-9]{12}", reference):
+    if not re.fullmatch(r"PS-(?:[A-Z0-9]{12}|[A-F0-9]{32})", reference):
         return error_response("Enter a valid order reference.")
     try:
         phone = normalize_phone(phone_value)

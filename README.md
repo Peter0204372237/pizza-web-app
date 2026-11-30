@@ -61,10 +61,10 @@ Open `http://127.0.0.1:8000/` to use the storefront. Use `http://127.0.0.1:8000/
 - `GET /api/deals/` — active offers and their display/promotion details.
 - `POST /api/orders/quote/` — calculate server-side item prices and applicable offer before checkout.
 - `GET /api/pizzas/<slug>/` — one pizza and its customization data.
-- `POST /api/orders/` — create a cash-on-delivery order from delivery details and cart items.
+- `POST /api/orders/` — create a cash-on-delivery order from delivery details and cart items. Checkout sends an `Idempotency-Key` UUID so retrying the same request cannot create a duplicate order.
 - `POST /api/orders/lookup/` — look up an order by its reference and the phone number used at checkout. The tracking page refreshes its status every 15 seconds until it is delivered or cancelled.
 
-The order tracker only returns an order when both the reference and phone number match. Online payment and customer accounts are not included.
+The order tracker only returns an order when both the reference and phone number match. New references contain 32 hexadecimal characters after `PS-`; existing 12-character references continue to work. Online payment and customer accounts are not included.
 
 ## Static files
 
@@ -78,7 +78,7 @@ Before deploying, set `DJANGO_DEBUG=false` and a unique `DJANGO_SECRET_KEY` in V
 
 For Vercel, configure either all five `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, and `DB_PORT` variables, or a provider-supplied `DATABASE_URL`/`POSTGRES_URL`. The URL must use the `postgres://` or `postgresql://` scheme. Use the values from your managed PostgreSQL provider; do not invent credentials. Configure the environments you deploy (Production and Preview, if used), then redeploy. Keep credentials in Vercel's environment settings, not in source files.
 
-Apply the category migration to Neon as a coordinated, one-time release step using the same production database configuration as Vercel:
+Apply pending migrations, including the security-hardening migration, to Neon as a coordinated release step using the same production database configuration as Vercel:
 
 ```powershell
 python manage.py showmigrations ordering
@@ -87,4 +87,4 @@ python manage.py migrate --noinput
 python manage.py showmigrations ordering
 ```
 
-Back up Neon first. Migration `0011` removes the obsolete `Deal.eligible_category` column after saving each category-pair promotion's existing pizza membership in its eligible-pizza list. Coordinate the migration with the Vercel release so an older deployment is not left serving requests after that column is removed. Do not run migrations at serverless function startup. After deployment, verify `GET /api/pizzas/`, `GET /api/deals/`, and a checkout quote. Migrations create the schema and initial menu/deal records, but they do not copy existing customer, order, or product records from SQLite. Back up and transfer any existing records separately before switching production traffic to PostgreSQL.
+Back up Neon first. Migration `0011` removes the obsolete `Deal.eligible_category` column after saving each category-pair promotion's existing pizza membership in its eligible-pizza list. Migration `0012` adds order idempotency fields, extends generated order references, and creates the shared database cache table used for production rate limits. Coordinate the migrations with the Vercel release so an older deployment is not left serving requests after schema changes. Do not run migrations at serverless function startup. Back up Neon first. After deployment, verify `GET /api/pizzas/`, `GET /api/deals/`, and a checkout quote. Migrations create the schema and initial menu/deal records, but they do not copy existing customer, order, or product records from SQLite. Back up and transfer any existing records separately before switching production traffic to PostgreSQL.

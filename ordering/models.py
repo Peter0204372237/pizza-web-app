@@ -1,4 +1,5 @@
 import uuid
+from urllib.parse import urlsplit
 
 from django.core.exceptions import ValidationError
 from django.core.validators import MinValueValidator
@@ -6,7 +7,32 @@ from django.db import models
 
 
 def new_order_reference():
-    return f"PS-{uuid.uuid4().hex[:12].upper()}"
+    return f"PS-{uuid.uuid4().hex.upper()}"
+
+
+def is_safe_deal_button_url(value):
+    if (
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+        or "\\" in value
+        or any(ord(character) < 32 for character in value)
+    ):
+        return False
+
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme:
+            return (
+                parsed.scheme.lower() == "https"
+                and bool(parsed.hostname)
+                and parsed.username is None
+                and parsed.password is None
+            )
+    except ValueError:
+        return False
+
+    return not parsed.netloc and not parsed.path.startswith("//")
 
 
 class Category(models.Model):
@@ -167,6 +193,13 @@ class Deal(models.Model):
         blank=True,
     )
 
+    def clean(self):
+        super().clean()
+        if not is_safe_deal_button_url(self.button_url):
+            raise ValidationError(
+                {"button_url": "Use a relative URL or an absolute HTTPS URL."}
+            )
+
     class Meta:
         ordering = ["-is_featured", "sort_order", "title"]
 
@@ -184,10 +217,21 @@ class Order(models.Model):
         CANCELLED = "cancelled", "Cancelled"
 
     reference = models.CharField(
-        max_length=15,
+        max_length=35,
         unique=True,
         default=new_order_reference,
         editable=False,
+    )
+    idempotency_key = models.CharField(
+        max_length=36,
+        null=True,
+        blank=True,
+        unique=True,
+    )
+    request_fingerprint = models.CharField(
+        max_length=64,
+        null=True,
+        blank=True,
     )
     customer_name = models.CharField(max_length=120)
     phone = models.CharField(max_length=15, db_index=True)
