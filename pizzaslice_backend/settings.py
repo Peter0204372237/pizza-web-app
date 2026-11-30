@@ -4,11 +4,15 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from django.core.exceptions import ImproperlyConfigured
 from django.core.management.utils import get_random_secret_key
+from dotenv import load_dotenv
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 IS_VERCEL = os.environ.get("VERCEL", "").lower() in {"1", "true", "yes"}
+if not IS_VERCEL:
+    load_dotenv(BASE_DIR / ".env.local", override=False)
+
 DEBUG = os.environ.get(
     "DJANGO_DEBUG",
     "false" if IS_VERCEL else "true",
