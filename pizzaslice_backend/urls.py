@@ -1,7 +1,32 @@
 from django.contrib import admin
+from django.http import HttpResponse
 from django.urls import path, re_path
+from django_ratelimit.decorators import ratelimit
 
 from ordering import views
+
+
+admin_login = admin.site.login
+
+
+@ratelimit(
+    group="admin-login",
+    key="ip",
+    rate="5/15m",
+    method="POST",
+    block=False,
+)
+def rate_limited_admin_login(request, *args, **kwargs):
+    if getattr(request, "limited", False):
+        return HttpResponse(
+            "Too many login attempts. Please try again later.",
+            status=429,
+            headers={"Retry-After": "900"},
+        )
+    return admin_login(request, *args, **kwargs)
+
+
+admin.site.login = rate_limited_admin_login
 
 
 urlpatterns = [

@@ -87,6 +87,21 @@ MIDDLEWARE = [
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
 ]
 
+CACHES = {
+    "default": {
+        "BACKEND": (
+            "django.core.cache.backends.db.DatabaseCache"
+            if not DEBUG
+            else "django.core.cache.backends.locmem.LocMemCache"
+        ),
+        "LOCATION": "django_cache" if not DEBUG else "pizzaslice-rate-limits",
+    }
+}
+RATELIMIT_USE_CACHE = "default"
+RATELIMIT_ENABLE = True
+RATELIMIT_FAIL_OPEN = DEBUG
+RATELIMIT_IP_META_KEY = "ordering.views.ratelimit_ip"
+
 ROOT_URLCONF = "pizzaslice_backend.urls"
 
 TEMPLATES = [
@@ -172,6 +187,8 @@ def postgres_database_from_url(database_url):
             "sslkey",
         }
     }
+    if not DEBUG and options.get("sslmode") not in {"require", "verify-ca", "verify-full"}:
+        options["sslmode"] = "require"
     database = {
         "ENGINE": "django.db.backends.postgresql",
         "NAME": database_name,
@@ -201,6 +218,7 @@ elif all(DATABASE_CONFIG.values()):
             "PASSWORD": DATABASE_CONFIG["DB_PASSWORD"],
             "HOST": DATABASE_CONFIG["DB_HOST"],
             "PORT": DATABASE_CONFIG["DB_PORT"],
+            "OPTIONS": {"sslmode": "require"} if not DEBUG else {},
         }
     }
 elif DATABASE_URL:

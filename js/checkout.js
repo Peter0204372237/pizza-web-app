@@ -30,6 +30,16 @@
         return decodeURIComponent(cookie.slice("csrftoken=".length));
     }
 
+    function orderIdempotencyKey() {
+        const storageKey = "pizzaSliceOrderIdempotencyKey";
+        let key = sessionStorage.getItem(storageKey);
+        if (!key) {
+            key = crypto.randomUUID();
+            sessionStorage.setItem(storageKey, key);
+        }
+        return key;
+    }
+
     async function readJsonResponse(response, fallbackMessage) {
         const contentType = response.headers.get("content-type") || "";
         if (!contentType.toLowerCase().includes("application/json")) {
@@ -65,7 +75,7 @@
     function isOrderConfirmation(order) {
         return Boolean(order) &&
             typeof order.reference === "string" &&
-            /^PS-[A-Z0-9]{12}$/.test(order.reference) &&
+            /^PS-(?:[A-Z0-9]{12}|[A-F0-9]{32})$/.test(order.reference) &&
             typeof order.total === "string" &&
             Number.isFinite(Number(order.total)) &&
             Array.isArray(order.discounts) &&
@@ -209,12 +219,14 @@
                 },
                 items: orderItems(items)
             });
+            const idempotencyKey = orderIdempotencyKey();
             orderSubmissionUncertain = true;
             const response = await fetch("/api/orders/", {
                 method: "POST",
                 headers: {
                     "Content-Type": "application/json",
-                    "X-CSRFToken": csrf
+                    "X-CSRFToken": csrf,
+                    "Idempotency-Key": idempotencyKey
                 },
                 body: requestBody
             });
@@ -225,6 +237,9 @@
             }
             if (!response.ok) {
                 orderSubmissionUncertain = false;
+                if (response.status === 409) {
+                    sessionStorage.removeItem("pizzaSliceOrderIdempotencyKey");
+                }
                 const errorOrder = await readJsonResponse(
                     response,
                     "We couldn’t place your order"
@@ -240,6 +255,7 @@
             }
 
             orderSubmissionUncertain = false;
+            sessionStorage.removeItem("pizzaSliceOrderIdempotencyKey");
             let cartClearWarning = "";
             try {
                 window.PizzaCart.clear();

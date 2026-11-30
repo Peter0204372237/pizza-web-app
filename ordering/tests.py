@@ -1,5 +1,6 @@
 import json
 import tempfile
+import uuid
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -7,7 +8,8 @@ from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.staticfiles import finders
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.core.cache import cache
+from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 
 from .admin import PizzaAdminForm
@@ -60,6 +62,7 @@ class FrontendAssetTests(SimpleTestCase):
 
 class OrderingApiTests(TestCase):
     def setUp(self):
+        cache.clear()
         self.pizza = Pizza.objects.get(slug="margherita")
         self.payload = {
             "customer": {
@@ -85,11 +88,14 @@ class OrderingApiTests(TestCase):
             ],
         }
 
-    def post_json(self, url, payload):
+    def post_json(self, url, payload, **extra):
+        if url == "/api/orders/" and "HTTP_IDEMPOTENCY_KEY" not in extra:
+            extra["HTTP_IDEMPOTENCY_KEY"] = str(uuid.uuid4())
         return self.client.post(
             url,
             data=json.dumps(payload),
             content_type="application/json",
+            **extra,
         )
 
     def standard_item(self, slug, size="S"):
@@ -103,6 +109,144 @@ class OrderingApiTests(TestCase):
             "extraToppings": [],
             "removedIngredients": [],
         }
+
+    def test_order_quote_returns_429_after_limit(self):
+        payload = {"items": [self.standard_item("margherita")]}
+        for _ in range(60):
+            response = self.post_json("/api/orders/quote/", payload)
+            self.assertEqual(response.status_code, 200)
+
+        limited = self.post_json("/api/orders/quote/", payload)
+        self.assertEqual(limited.status_code, 429)
+        self.assertIn("Retry-After", limited.headers)
+        self.assertEqual(limited.json()["error"], "Too many requests. Please try again later.")
+
+    def test_order_creation_returns_429_after_limit(self):
+        for _ in range(10):
+            response = self.post_json("/api/orders/", self.payload)
+            self.assertEqual(response.status_code, 201)
+
+        limited = self.post_json("/api/orders/", self.payload)
+        self.assertEqual(limited.status_code, 429)
+        self.assertEqual(limited.headers["Retry-After"], "3600")
+
+    def test_order_tracking_returns_429_after_limit(self):
+        payload = {"order": "PS-ABCDEF123456", "phone": "233241234567"}
+        for _ in range(12):
+            response = self.post_json("/api/orders/lookup/", payload)
+            self.assertEqual(response.status_code, 404)
+
+        limited = self.post_json("/api/orders/lookup/", payload)
+        self.assertEqual(limited.status_code, 429)
+        self.assertEqual(limited.headers["Retry-After"], "600")
+
+    def test_order_tracking_accepts_legacy_alphanumeric_references(self):
+        response = self.post_json(
+            "/api/orders/lookup/",
+            {"order": "PS-ZZZZZZZZZZZZ", "phone": "233241234567"},
+        )
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_order_tracking_ip_limit_catches_changing_details(self):
+        for index in range(30):
+            payload = {
+                "order": f"PS-{index:012X}",
+                "phone": f"233241234{index:03d}",
+            }
+            response = self.post_json("/api/orders/lookup/", payload)
+            self.assertIn(response.status_code, {404, 400})
+
+        limited_payload = {
+            "order": "PS-FFFFFFFFFFFF",
+            "phone": "233241234999",
+        }
+        limited = self.post_json("/api/orders/lookup/", limited_payload)
+        self.assertEqual(limited.status_code, 429)
+        self.assertEqual(limited.headers["Retry-After"], "600")
+
+    def test_tracking_ip_ignores_untrusted_forwarded_for_outside_vercel(self):
+        from .views import client_ip
+
+        request = RequestFactory().post(
+            "/api/orders/lookup/",
+            HTTP_X_FORWARDED_FOR="198.51.100.10",
+        )
+        request.META["REMOTE_ADDR"] = "203.0.113.15"
+
+        self.assertEqual(client_ip(request), "203.0.113.15")
+
+    @override_settings(IS_VERCEL=True)
+    def test_tracking_ip_uses_vercel_forwarded_ip(self):
+        from .views import client_ip
+
+        request = RequestFactory().post(
+            "/api/orders/lookup/",
+            HTTP_X_FORWARDED_FOR="198.51.100.10",
+            HTTP_X_VERCEL_FORWARDED_FOR="203.0.113.20",
+        )
+
+        self.assertEqual(client_ip(request), "203.0.113.20")
+
+    def test_order_creation_is_idempotent_and_rejects_key_reuse(self):
+        key = str(uuid.uuid4())
+
+        first = self.post_json(
+            "/api/orders/",
+            self.payload,
+            HTTP_IDEMPOTENCY_KEY=key,
+        )
+        repeated = self.post_json(
+            "/api/orders/",
+            self.payload,
+            HTTP_IDEMPOTENCY_KEY=key,
+        )
+
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(repeated.status_code, 201)
+        self.assertEqual(repeated.json()["reference"], first.json()["reference"])
+        self.assertEqual(Order.objects.count(), 1)
+
+        changed_payload = dict(self.payload)
+        changed_payload["customer"] = dict(self.payload["customer"])
+        changed_payload["customer"]["address"] = "Different address"
+        conflicting = self.post_json(
+            "/api/orders/",
+            changed_payload,
+            HTTP_IDEMPOTENCY_KEY=key,
+        )
+
+        self.assertEqual(conflicting.status_code, 409)
+        self.assertEqual(Order.objects.count(), 1)
+
+    def test_deal_api_removes_unsafe_button_urls(self):
+        deal = Deal.objects.first()
+        deal.button_url = "javascript:alert(1)"
+        deal.save(update_fields=["button_url"])
+
+        response = self.client.get("/api/deals/")
+        serialized = next(
+            item
+            for item in response.json()["deals"]
+            if item["title"] == deal.title
+        )
+
+        self.assertEqual(serialized["button_url"], "")
+
+    def test_admin_login_returns_429_after_repeated_invalid_attempts(self):
+        for _ in range(5):
+            response = self.client.post(
+                "/admin/login/",
+                {"username": "unknown", "password": "invalid"},
+            )
+            self.assertEqual(response.status_code, 200)
+
+        limited = self.client.post(
+            "/admin/login/",
+            {"username": "unknown", "password": "invalid"},
+        )
+        self.assertEqual(limited.status_code, 429)
+        self.assertEqual(limited.headers["Retry-After"], "900")
 
     def test_catalog_lists_seeded_pizzas_and_server_prices(self):
         response = self.client.get("/api/pizzas/")
@@ -570,7 +714,7 @@ class OrderingApiTests(TestCase):
 
         self.assertEqual(response.status_code, 201)
         created = response.json()
-        self.assertRegex(created["reference"], r"^PS-[A-F0-9]{12}$")
+        self.assertRegex(created["reference"], r"^PS-[A-F0-9]{32}$")
         self.assertEqual(created["total"], "82.00")
         self.assertEqual(created["status"], Order.Status.RECEIVED)
         order = Order.objects.get(reference=created["reference"])
@@ -760,6 +904,7 @@ class OrderingApiTests(TestCase):
             data=json.dumps(self.payload),
             content_type="application/json",
             HTTP_X_CSRFTOKEN=csrf_token,
+            HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
         )
 
         self.assertEqual(response.status_code, 201)
